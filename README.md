@@ -10,7 +10,8 @@ python lighttables.py [ファイル.pdf]
 ```
 
 - 要るもの：Python 3.12、PySide6（6.12 で確認。PDF の描画は PySide6 の QtPdf を使う）
-- UI は Seiton UI（`..\SeitonUI`）。別の場所に置いたときは環境変数 `SEITON_UI` でそのフォルダを指す。
+- UI は Seiton UI（このフォルダの隣の `SeitonUI` フォルダ）。別の場所に置いたときは環境変数 `SEITON_UI` でそのフォルダを指す。
+  Seiton UI は今のところ公開していないので、このリポジトリだけでは動かない。
 - 試しに見るなら `python tools/make_sample.py` で `sample.pdf`（1P 表面、2P 裏面の鏡像）を作る。
 
 ## exe 版を作る
@@ -60,3 +61,7 @@ python tools/build_exe.py
 ## 本命
 
 元データ（ガーバー）がもらえるなら、KiCad の GerbView で見るほうがよい。これは PDF しか手に入らないときの道具。
+
+## ライセンス
+
+MIT（LICENSE）。exe には PySide6 / Qt（LGPLv3）と PDFium（BSD）が入る。exe を配るときは、それぞれのライセンスの条件も守る。
