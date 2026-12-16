@@ -1,0 +1,4 @@
+# 会社の基板データを間違えて入れないよう、PDF は全部除外（sample.pdf は tools/make_sample.py で作り直せる）
+*.pdf
+*.png
+__pycache__/
