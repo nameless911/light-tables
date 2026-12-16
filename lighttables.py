@@ -17,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QImage, QPainter, QPainterPath, QPalette, QPen, QTransform
 from PySide6.QtPdf import QPdfDocument, QPdfDocumentRenderOptions
-from PySide6.QtWidgets import (QCheckBox, QSizePolicy, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QCheckBox, QSizePolicy, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QInputDialog,
                                QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSlider,
                                QSpinBox, QVBoxLayout, QWidget)
 
@@ -43,6 +43,7 @@ COMMON_COLORS = [("黒", "#000000"), ("そのまま", None)]   # None は PDF �
 SCALES = [("1:1", 1.0), ("2:1（図面が 2 倍）", 2.0), ("4:1", 4.0), ("5:1", 5.0), ("10:1", 10.0),
           ("1:2（図面が半分）", 0.5)]
 ZOOMS = [25, 50, 100, 200, 400, 800, 1600, 3200]
+RULER_MM = 100   # 実寸を合わせるときに出す線の長さ
 INACTIVE_GRAY = "#5f636a"   # 窓のフォーカスが外れたときの「選んでいるもの」（Seiton UI の INACTIVE_HIGHLIGHT）
 
 SCREEN_HELP = "ホイール：拡大縮小　ドラッグ：移動　Shift+ドラッグ・矢印：選んだ層をずらす　Space：選んだ層だけ　F：フリッカー　M：測る　F1：使い方"
@@ -139,6 +140,8 @@ class Canvas(QWidget):
         self.hover = None         # カーソルの所（台の座標）
         self.measures = []        # 測ったもの
         self.scale = 1.0          # 図面の縮尺（図面上の長さ / 実物の長さ）
+        self.calib = {}           # 画面ごとの実寸の合わせ（screen_key → 倍率）
+        self.show_ruler = False   # 実寸を合わせるときの線
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setMinimumSize(300, 200)
@@ -180,8 +183,23 @@ class Canvas(QWidget):
         self.zoom = z
         self.changed()
 
+    def screen_key(self):
+        s = self.screen()
+        ps, g = s.physicalSize(), s.geometry()
+        return f"{s.manufacturer()} {s.model()} {ps.width():.0f}x{ps.height():.0f}mm {g.width()}x{g.height()}"
+
     def real_size_zoom(self):
-        return self.logicalDpiX() / 72.0
+        """実寸（紙と同じ大きさ）のときの、画面の論理 px / pt。
+
+        画面の物理的な大きさ（モニターが知らせる mm）から出す。Windows の拡大率の 96dpi 基準は使わない
+        （高解像度のノート PC では、実寸より大きく小さくずれる）。モニターが大きさを正しく知らせないときは、
+        「実寸を合わせる…」で定規に合わせた倍率（calib）を掛ける。
+        """
+        s = self.screen()
+        phys = s.physicalDotsPerInch()
+        if not 40 < phys < 1200:   # 大きさを知らせないモニター：Windows の値で代用
+            phys = s.logicalDotsPerInch() * self.devicePixelRatioF()
+        return phys / self.devicePixelRatioF() / 72.0 * self.calib.get(self.screen_key(), 1.0)
 
     # 細かい描き直し ------------------------------------------------
     def render_patches(self):
@@ -344,6 +362,22 @@ class Canvas(QWidget):
         for pt in self.pending:
             cross(pt)
 
+    def _draw_ruler(self, p):
+        """実寸で RULER_MM の線を、台の上のほうに出す（下は入力の窓に隠れるので）。"""
+        length = RULER_MM * MM * self.real_size_zoom()
+        x0, y = (self.width() - length) / 2, 70.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 235))
+        p.drawRect(QRectF(x0 - 20, y - 46, length + 40, 74))
+        pen = QPen(QColor("#000000"), 2)
+        p.setPen(pen)
+        p.drawLine(QPointF(x0, y), QPointF(x0 + length, y))
+        for k in range(0, RULER_MM + 1, 10):   # 10mm ごとの目盛り
+            x = x0 + length * k / RULER_MM
+            h = 14 if k % 50 == 0 else 7
+            p.drawLine(QPointF(x, y - h), QPointF(x, y + h))
+        p.drawText(QRectF(x0, y - 44, length, 24), Qt.AlignCenter, f"この線（{RULER_MM} mm のつもり）を、定規で測ってください")
+
     # 描く --------------------------------------------------------
     def paintEvent(self, e):
         p = QPainter(self)
@@ -394,6 +428,8 @@ class Canvas(QWidget):
             p.drawRoundedRect(r, 3, 3)
             p.setPen(Qt.white)
             p.drawText(r, Qt.AlignCenter, txt)
+        if self.show_ruler:
+            self._draw_ruler(p)
         if not self.layers:
             p.setPen(self.palette().color(QPalette.PlaceholderText))
             p.drawText(self.rect(), Qt.AlignCenter, "PDF をここに落とすか、ファイル → 開く…（Ctrl+O）")
@@ -607,7 +643,8 @@ MENUS = [
     ]),
     ("表示", [
         ("全体を表示", "見せている層が全部入る大きさにする（台をダブルクリックでも同じ）"),
-        ("実寸で表示", "画面の上で、紙と同じ大きさにする（画面の設定による目安）"),
+        ("実寸で表示", "画面の上で、紙と同じ大きさにする（モニターの大きさから。ずれていたら「実寸を合わせる…」）"),
+        ("実寸を合わせる…", "画面に出した線を定規で測って、実寸のずれを直す（画面ごとに覚える）"),
         ("拡大", "真ん中を中心に大きくする（ホイールでも）"),
         ("縮小", "真ん中を中心に小さくする（ホイールでも）"),
         None,
@@ -677,6 +714,10 @@ class Window(QMainWindow):
         self.canvas = Canvas()
         self.canvas.cursorMoved.connect(self._cursor)
         self.canvas.viewChanged.connect(self._zoom_label)
+        try:
+            self.canvas.calib = json.loads(self.settings.value("realCalib", "{}"))
+        except (TypeError, ValueError):
+            self.canvas.calib = {}
         self.canvas.layerMoved.connect(self._layer_moved)
         self.canvas.measured.connect(self._measured)
         self.canvas.toolChanged.connect(self._sync_tools)
@@ -720,7 +761,7 @@ class Window(QMainWindow):
 
         self.actions = build_menus(self, MENUS, shortcuts=SHORTCUTS, handlers={
             "開く…": self.open_dialog, "PDF を追加…": self.add_dialog, "見ている範囲を画像で保存…": self.export,
-            "全体を表示": self.canvas.fit, "実寸で表示": lambda: self.canvas.zoom_at(self.canvas.real_size_zoom() / self.canvas.zoom),
+            "全体を表示": self.canvas.fit, "実寸を合わせる…": self.calibrate, "実寸で表示": lambda: self.canvas.zoom_at(self.canvas.real_size_zoom() / self.canvas.zoom),
             "拡大": lambda: self.canvas.zoom_at(1.25), "縮小": lambda: self.canvas.zoom_at(0.8),
             "フリッカー": lambda: self.flick_btn.toggle(),
             "左右反転": lambda: self.flip.toggle(), "90° 回す": self._rot90, "位置合わせを元に戻す": self._reset,
@@ -1230,6 +1271,32 @@ class Window(QMainWindow):
             self.pos_label.setText("")
         else:
             self.pos_label.setText(f"x {pt.x() / MM:7.2f}  y {pt.y() / MM:7.2f} mm")
+
+    def calibrate(self):
+        c = self.canvas
+        c.show_ruler = True
+        c.update()
+        v, ok = QInputDialog.getDouble(self, "実寸を合わせる",
+                                       f"台の上に出した線（{RULER_MM} mm のつもり）を定規で測った長さ（mm）：",
+                                       RULER_MM, 5, 2000, 1)
+        c.show_ruler = False
+        if ok and v > 0:
+            key = c.screen_key()
+            z = c.zoom / c.real_size_zoom()   # 今の「実寸の何 %」は保つ
+            c.calib[key] = c.calib.get(key, 1.0) * RULER_MM / v
+            if abs(c.calib[key] - 1) < 0.002:
+                del c.calib[key]   # モニターの値どおり
+            self.settings.setValue("realCalib", json.dumps(c.calib))
+            c.zoom_at(z * c.real_size_zoom() / c.zoom)
+            self.statusBar().showMessage(f"実寸を合わせた（この画面の倍率 ×{c.calib.get(key, 1.0):.3f}）", 8000)
+        c.update()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        h = self.windowHandle()
+        if h and not getattr(self, "_screen_hooked", False):   # 別のモニターに移したら、実寸の % を出し直す
+            h.screenChanged.connect(lambda *_: self._zoom_label())
+            self._screen_hooked = True
 
     def _zoom_label(self):
         if not self.zoom_box.lineEdit().hasFocus():
