@@ -13,6 +13,17 @@ python lighttables.py [ファイル.pdf]
 - UI は Seiton UI（`..\SeitonUI`）。別の場所に置いたときは環境変数 `SEITON_UI` でそのフォルダを指す。
 - 試しに見るなら `python tools/make_sample.py` で `sample.pdf`（1P 表面、2P 裏面の鏡像）を作る。
 
+## exe 版を作る
+
+```
+python -m pip install pyinstaller
+python tools/build_exe.py
+```
+
+`dist/LightTables/` ができる（約 120MB）。Python の無い PC にはこのフォルダごと渡し、中の `LightTables.exe` を開く。
+1 ファイル形式はウイルス対策ソフトに誤検知されやすいので、フォルダ形式にしている。
+配るときは Qt / PySide6 のライセンス（LGPL）の条件を確かめる。
+
 ## できること
 
 - ページごとに層を作り、層ごとに「見せる・隠す」「濃さ」「色」「ページ」を選ぶ
