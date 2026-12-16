@@ -9,6 +9,7 @@
   動かしている間は、あらかじめ描いておいた粗い画像で追いかける。
 """
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QImage, QPainter, QPainterPath, QPalette, QPen, QTransform
 from PySide6.QtPdf import QPdfDocument, QPdfDocumentRenderOptions
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QCheckBox, QSizePolicy, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSlider,
                                QSpinBox, QVBoxLayout, QWidget)
 
@@ -24,17 +25,32 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBo
 sys.path.insert(0, os.environ.get("SEITON_UI", str(Path(__file__).resolve().parent.parent / "SeitonUI")))
 from seiton import build_menus, create_app  # noqa: E402
 
+import measure  # noqa: E402
+
 APP = "LightTables"
 MM = 72 / 25.4          # 1mm を pt に
 BASE_PX = 2000          # 動かしている間に使う粗い画像の長辺（px）
 PATCH_DELAY_MS = 120    # 止まってから描き直すまでの待ち
-COLORS = [              # 層の色の候補（名前, 色）。None はそのままの色
-    ("赤", "#e0301e"), ("青", "#1e5ae0"), ("緑", "#1e9e3a"), ("橙", "#e88a00"),
-    ("紫", "#9a2ee0"), ("水色", "#00a5c8"), ("黒", "#000000"), ("そのまま", None),
-]
-DEFAULT_COLORS = ["#e0301e", "#1e5ae0", "#1e9e3a", "#e88a00", "#9a2ee0", "#00a5c8"]
+# 層の色の候補（名前, 色）。この順に、開いたページへ割り当てる。
+PALETTES = {
+    "normal": [("赤", "#e0301e"), ("青", "#1e5ae0"), ("緑", "#1e9e3a"), ("橙", "#e88a00"),
+               ("紫", "#9a2ee0"), ("水色", "#00a5c8")],
+    # 色覚に配慮した配色（Okabe-Ito）。1 色型以外の色覚で見分けやすい。2 枚なら朱と青。
+    "safe": [("朱", "#d55e00"), ("青", "#0072b2"), ("青緑", "#009e73"), ("赤紫", "#cc79a7"),
+             ("空色", "#56b4e9"), ("橙", "#e69f00")],
+}
+COMMON_COLORS = [("黒", "#000000"), ("そのまま", None)]   # None は PDF の色のまま
+SCALES = [("1:1", 1.0), ("2:1（図面が 2 倍）", 2.0), ("4:1", 4.0), ("5:1", 5.0), ("10:1", 10.0),
+          ("1:2（図面が半分）", 0.5)]
+ZOOMS = [25, 50, 100, 200, 400, 800, 1600, 3200]
+INACTIVE_GRAY = "#5f636a"   # 窓のフォーカスが外れたときの「選んでいるもの」（Seiton UI の INACTIVE_HIGHLIGHT）
 
-SCREEN_HELP = "ホイール：拡大縮小　ドラッグ：移動　Shift+ドラッグ・矢印：選んだ層をずらす　Space：選んだ層だけ　F：フリッカー　F1：使い方"
+SCREEN_HELP = "ホイール：拡大縮小　ドラッグ：移動　Shift+ドラッグ・矢印：選んだ層をずらす　Space：選んだ層だけ　F：フリッカー　M：測る　F1：使い方"
+TOOL_HELP = {
+    "dist": "2 点の距離：始めの点と終わりの点をクリック（Shift で水平・垂直）。Esc でやめる",
+    "hole": "穴の大きさ：穴の中（またはパッドの上）をクリックすると、つながった範囲を測る。Esc でやめる",
+    "circle3": "3 点で円：円のふちを 3 か所クリック。Esc でやめる",
+}
 
 
 # ---------------------------------------------------------------- 層
@@ -50,7 +66,7 @@ class Layer:
         self.flip = False        # 左右反転
         self.dx = self.dy = 0.0  # ずらし（pt）
         self.rot = 0.0           # 回転（度、ページの中心まわり）
-        self.name = ""
+        self.name = self.label = ""
         self._base = None        # (キー, 粗い画像)
         self.patch = None        # (キー, ページ上の範囲, 画像)
 
@@ -106,6 +122,8 @@ class Canvas(QWidget):
     cursorMoved = Signal(QPointF)   # 台の座標（pt）。外に出たら NaN
     viewChanged = Signal()
     layerMoved = Signal()
+    measured = Signal(str)          # 測った結果の文
+    toolChanged = Signal()
 
     def __init__(self):
         super().__init__()
@@ -115,6 +133,12 @@ class Canvas(QWidget):
         self.zoom = 1.0           # 画面の px / pt
         self.tx = self.ty = 0.0
         self._drag = None
+        self._press = None
+        self.tool = None          # 測る道具："dist" / "hole" / "circle3" / None
+        self.pending = []         # 測っている途中の点（台の座標）
+        self.hover = None         # カーソルの所（台の座標）
+        self.measures = []        # 測ったもの
+        self.scale = 1.0          # 図面の縮尺（図面上の長さ / 実物の長さ）
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setMinimumSize(300, 200)
@@ -193,6 +217,133 @@ class Canvas(QWidget):
             l.patch = (key, rect, tint(img, l.color))
         self.update()
 
+    # 測る --------------------------------------------------------
+    def mm(self, pt):
+        """台の長さ（pt）→ 実物の mm（図面の縮尺で割る）。"""
+        return pt / MM / self.scale
+
+    def set_tool(self, tool):
+        self.tool = tool if tool != self.tool else None
+        self.pending = []
+        self.setCursor(Qt.CrossCursor) if self.tool else self.unsetCursor()
+        self.toolChanged.emit()
+        self.update()
+
+    def clear_measures(self):
+        self.measures.clear()
+        self.pending = []
+        self.update()
+
+    def text(self, m):
+        f = self.mm
+        if m["kind"] == "dist":
+            a, b = m["pts"]
+            return f"{f(math.dist((a.x(), a.y()), (b.x(), b.y()))):.3f} mm（横 {f(abs(b.x() - a.x())):.3f}・縦 {f(abs(b.y() - a.y())):.3f}）"
+        if m["kind"] == "circle3":
+            return f"φ{f(2 * m['r']):.3f} mm（3 点の円）"
+        what = "塗り" if m["ink"] else "白抜き"   # 黒く塗った丸か、線で囲まれた白い所か
+        if m["round"]:
+            return f"φ{f(m['d']):.3f} mm（{what}）"
+        return f"{f(m['w']):.3f} × {f(m['h']):.3f} mm（{what}）"
+
+    def _snap(self, a, b):
+        dx, dy = b.x() - a.x(), b.y() - a.y()
+        return QPointF(b.x(), a.y()) if abs(dx) >= abs(dy) else QPointF(a.x(), b.y())
+
+    def measure_click(self, world, shift):
+        if self.tool == "dist":
+            if self.pending:
+                b = self._snap(self.pending[0], world) if shift else world
+                self._add(dict(kind="dist", pts=[self.pending[0], b]))
+                self.pending = []
+            else:
+                self.pending = [world]
+        elif self.tool == "circle3":
+            self.pending.append(world)
+            if len(self.pending) == 3:
+                c = measure.circle3(*self.pending)
+                self.pending = []
+                if c is None:
+                    self.measured.emit("3 点が一直線に並んでいるので、円にならない")
+                else:
+                    self._add(dict(kind="circle3", c=c[0], r=c[1]))
+        elif self.tool == "hole":
+            ls = [self.selected] if self.selected in self.shown() else self.shown()
+            if not ls:
+                self.measured.emit("見せている層がないので、測れない")
+                return
+            l = ls[0]
+            inv, _ = l.transform().inverted()
+            r = measure.find_region(l, inv.map(world))
+            if r is None:
+                self.measured.emit(f"囲まれた範囲が見つからない（{l.label}）。穴のふちが切れているか、配線とつながっている。3 点で円を使う")
+                return
+            t = l.transform()
+            a, b = r["box"]
+            box = [t.map(QPointF(a.x(), a.y())), t.map(QPointF(b.x(), a.y())), t.map(QPointF(b.x(), b.y())), t.map(QPointF(a.x(), b.y()))]
+            self._add(dict(kind="hole", c=t.map(r["center"]), r=r["d"] / 2, box=box, layer=l.label,
+                           **{k: r[k] for k in ("ink", "w", "h", "d", "round")}))
+        self.update()
+
+    def _add(self, m):
+        self.measures.append(m)
+        extra = f"（{m['layer']}）" if "layer" in m else ""
+        self.measured.emit(self.text(m) + extra)
+
+    def _draw_measures(self, p, v):
+        acc = self.palette().color(QPalette.Highlight)
+        halo = QPen(QColor(255, 255, 255, 220), 4)
+        line = QPen(acc, 1.6)
+        for pen in (halo, line):
+            pen.setCosmetic(True)
+
+        def stroke(draw):
+            for pen in (halo, line):
+                p.setPen(pen)
+                draw()
+
+        def label(at, txt, center=False):
+            q = v.map(at) + QPointF(0 if center else 6, -6)
+            r = QRectF(p.fontMetrics().boundingRect(txt)).adjusted(-5, -3, 5, 3)
+            r.moveBottomLeft(q)
+            if center:   # 距離は線の下に出す（穴の寸法は上に出るので重ねない）
+                r.moveLeft(q.x() - r.width() / 2)
+                r.moveTop(q.y() + 12)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 170))
+            p.drawRoundedRect(r, 3, 3)
+            p.setPen(Qt.white)
+            p.drawText(r, Qt.AlignCenter, txt)
+            p.setBrush(Qt.NoBrush)
+
+        def cross(pt):
+            q = v.map(pt)
+            stroke(lambda: (p.drawLine(q + QPointF(-5, 0), q + QPointF(5, 0)), p.drawLine(q + QPointF(0, -5), q + QPointF(0, 5))))
+
+        p.setBrush(Qt.NoBrush)
+        items = list(self.measures)
+        if self.tool == "dist" and self.pending and self.hover is not None:
+            items.append(dict(kind="dist", pts=[self.pending[0], self.hover], live=True))
+        for m in items:
+            if m["kind"] == "dist":
+                a, b = (v.map(x) for x in m["pts"])
+                stroke(lambda: p.drawLine(a, b))
+                cross(m["pts"][0])
+                cross(m["pts"][1])
+                a0, b0 = m["pts"]
+                label((a0 + b0) / 2, self.text(m), center=True)   # 線の真ん中に出す（端の印と重ねない）
+            else:
+                c, r = v.map(m["c"]), m["r"] * self.zoom
+                if m["kind"] == "hole" and not m["round"]:
+                    poly = [v.map(x) for x in m["box"]]
+                    stroke(lambda: p.drawPolygon(poly))
+                else:
+                    stroke(lambda: p.drawEllipse(c, r, r))
+                cross(m["c"])
+                label(m["c"] + QPointF(m["r"], -m["r"]) * 0.7, self.text(m))
+        for pt in self.pending:
+            cross(pt)
+
     # 描く --------------------------------------------------------
     def paintEvent(self, e):
         p = QPainter(self)
@@ -233,10 +384,11 @@ class Canvas(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawRect(QRectF(QPointF(), self.selected.size()))
         p.resetTransform()
+        self._draw_measures(p, v)
         if self.only is not None and self.layers:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(0, 0, 0, 150))
-            txt = f"  {self.only.name} だけ  "
+            txt = f"  {self.only.label} だけ  "
             r = p.fontMetrics().boundingRect(txt).adjusted(-6, -4, 6, 4)
             r.moveTopLeft(self.rect().topLeft() + QPointF(12, 12).toPoint())
             p.drawRoundedRect(r, 3, 3)
@@ -256,14 +408,20 @@ class Canvas(QWidget):
         self.zoom_at(1.0015 ** d, e.position())
 
     def mousePressEvent(self, e):
+        self._press = e.position()
         if e.button() in (Qt.LeftButton, Qt.MiddleButton):
-            move_layer = e.button() == Qt.LeftButton and e.modifiers() & Qt.ShiftModifier and self.selected
+            move_layer = e.button() == Qt.LeftButton and e.modifiers() & Qt.ShiftModifier and self.selected and not self.tool
             self._drag = (e.position(), "layer" if move_layer else "pan")
             self.setCursor(Qt.SizeAllCursor if move_layer else Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
         inv, _ = self.view().inverted()
-        self.cursorMoved.emit(inv.map(e.position()))
+        self.hover = inv.map(e.position())
+        if self.tool == "dist" and self.pending and e.modifiers() & Qt.ShiftModifier:
+            self.hover = self._snap(self.pending[0], self.hover)
+        self.cursorMoved.emit(self.hover)
+        if self.tool and self.pending:
+            self.update()
         if not self._drag:
             return
         last, mode = self._drag
@@ -280,10 +438,15 @@ class Canvas(QWidget):
 
     def mouseReleaseEvent(self, e):
         self._drag = None
-        self.unsetCursor()
+        self.setCursor(Qt.CrossCursor) if self.tool else self.unsetCursor()
+        if (self.tool and e.button() == Qt.LeftButton and self._press is not None
+                and (e.position() - self._press).manhattanLength() < 4):   # 動かさずに離した＝クリック
+            inv, _ = self.view().inverted()
+            self.measure_click(inv.map(e.position()), bool(e.modifiers() & Qt.ShiftModifier))
 
     def mouseDoubleClickEvent(self, e):
-        self.fit()
+        if not self.tool:
+            self.fit()
 
     def leaveEvent(self, e):
         self.cursorMoved.emit(QPointF(float("nan"), float("nan")))
@@ -300,6 +463,14 @@ class Canvas(QWidget):
         elif k == Qt.Key_Space and not e.isAutoRepeat() and self.selected:
             self.only = self.selected
             self.changed()
+        elif k == Qt.Key_Escape and (self.pending or self.tool):
+            if self.pending:
+                self.pending = []
+                self.update()
+            else:
+                self.set_tool(None)
+        elif k in (Qt.Key_Delete, Qt.Key_Backspace) and self.measures:
+            self.clear_measures()
         elif Qt.Key_1 <= k <= Qt.Key_9 and not e.modifiers() & ~Qt.KeypadModifier:
             i = k - Qt.Key_1
             if i < len(self.layers):
@@ -330,7 +501,7 @@ class LayerRow(QFrame):
         self.layer = layer
         self.setAutoFillBackground(True)
         h = QHBoxLayout(self)
-        h.setContentsMargins(6, 3, 6, 3)
+        h.setContentsMargins(22, 3, 6, 3)   # ファイルの見出しより一段下げる
         self.vis = QCheckBox()
         self.vis.setStatusTip("この層を見せる・隠す（台の上で数字キー 1〜9 でも切り替わる）")
         self.vis.toggled.connect(self._vis)
@@ -382,12 +553,53 @@ class LayerRow(QFrame):
         self.clicked.emit(self.layer)
 
 
+class FileRow(QFrame):
+    """読み込んだファイルの見出し。ページの層をまとめて見せる・隠す、ファイルを閉じる。"""
+    toggled = Signal(str, bool)
+    closed = Signal(str)
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        h = QHBoxLayout(self)
+        h.setContentsMargins(6, 4, 6, 2)
+        self.vis = QCheckBox()
+        self.vis.setStatusTip("このファイルのページを、まとめて見せる・隠す")
+        self._all = False
+        self.vis.clicked.connect(lambda: self.toggled.emit(self.path, not self._all))   # 一部だけのときは、全部見せる
+        name = QLabel(Path(path).name)
+        f = name.font()
+        f.setBold(True)
+        name.setFont(f)
+        name.setStatusTip(path)
+        name.setMinimumWidth(0)
+        name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)   # 長い名前で枠を広げない
+        close = QPushButton("閉じる")
+        close.setStatusTip("このファイルを閉じて、一覧と台から外す（層の設定は覚えているので、また開けば戻る）")
+        close.clicked.connect(lambda: self.closed.emit(self.path))
+        h.addWidget(self.vis)
+        h.addWidget(name, 1)
+        h.addWidget(close)
+
+    def sync(self, visible):
+        self._all = bool(visible) and all(visible)
+        self.vis.blockSignals(True)
+        if visible and all(visible):
+            self.vis.setCheckState(Qt.Checked)
+        elif any(visible):
+            self.vis.setCheckState(Qt.PartiallyChecked)   # 一部だけ見せている
+        else:
+            self.vis.setCheckState(Qt.Unchecked)
+        self.vis.blockSignals(False)
+
+
 # ---------------------------------------------------------------- 窓
 
 MENUS = [
     ("ファイル", [
         ("開く…", "PDF を開き、ページごとに層を作る（今の層は閉じる）"),
         ("PDF を追加…", "別の PDF のページを、層として足す（表と裏が別のファイルのとき）"),
+        ("ファイルを閉じる", "選んだ層のファイルを閉じる（層の設定は覚えているので、また開けば戻る）"),
         None,
         ("見ている範囲を画像で保存…", "台に見えているとおりを PNG に保存する"),
         None,
@@ -408,7 +620,16 @@ MENUS = [
         None,
         ("すべての層を見せる", "隠している層も全部見せる"),
     ]),
+    ("測る", [
+        ("2 点の距離", "クリックした 2 点の間の長さを測る（Shift で水平・垂直）"),
+        ("穴の大きさ", "穴の中（またはパッドの上）をクリックして、その大きさを測る"),
+        ("3 点で円", "円のふちを 3 か所クリックして、直径を測る（穴が自動で測れないとき）"),
+        None,
+        ("測った線を消す", "台に描いた寸法を全部消す（Delete でも）"),
+    ]),
     ("設定", [
+        ("配色", [("ふつう", "層の色を、赤・青・緑…にする"),
+                  ("色覚に配慮", "層の色を、色覚の違いがあっても見分けやすい色（朱・青・青緑…、Okabe-Ito）にする")]),
         ("文字の大きさ", [("OS の設定に合わせる", "Windows の文字の大きさに合わせる"),
                           ("9pt", "メニューの文字を 9pt にする"), ("11pt", "メニューの文字を 11pt にする"),
                           ("13pt", "メニューの文字を 13pt にする")]),
@@ -417,7 +638,8 @@ MENUS = [
 ]
 
 SHORTCUTS = {"PDF を追加…": "Ctrl+Shift+O", "見ている範囲を画像で保存…": "Ctrl+E", "全体を表示": "Ctrl+0",
-             "実寸で表示": "Ctrl+1", "拡大": "Ctrl+=", "縮小": "Ctrl+-", "フリッカー": "F", "左右反転": "H", "90° 回す": "R"}
+             "実寸で表示": "Ctrl+1", "拡大": "Ctrl+=", "縮小": "Ctrl+-", "フリッカー": "F", "左右反転": "H", "90° 回す": "R",
+             "2 点の距離": "M", "穴の大きさ": "O", "3 点で円": "Shift+O", "測った線を消す": "Delete"}
 
 HELP = """<h3>LightTables の使い方</h3>
 <table cellspacing=4>
@@ -430,7 +652,12 @@ HELP = """<h3>LightTables の使い方</h3>
 <tr><td>F</td><td>フリッカー（見せている層を 1 枚ずつ切り替える）</td></tr>
 <tr><td>1〜9</td><td>その番号の層を見せる・隠す</td></tr>
 <tr><td>H／R</td><td>選んだ層を左右反転／90° 回す</td></tr>
+<tr><td>M</td><td>2 点の距離を測る（Shift で水平・垂直）</td></tr>
+<tr><td>O</td><td>穴の大きさを測る（穴の中をクリック）</td></tr>
+<tr><td>Shift+O</td><td>3 点で円を測る（ふちを 3 か所クリック）</td></tr>
+<tr><td>Esc／Delete</td><td>測るのをやめる／測った線を消す</td></tr>
 </table>
+<p>寸法は PDF の上の長さを「図面の縮尺」で割った値です。図面が 2 倍で描かれていれば 2:1 を選びます。</p>
 <p>白い所は透けて、黒い線は層の色になります。重なった所は色が混ざって暗くなります。<br>
 層の設定（色・濃さ・反転・位置）はファイルごとに覚えていて、次に開いたときに戻ります。</p>"""
 
@@ -445,13 +672,19 @@ class Window(QMainWindow):
         self.setAcceptDrops(True)
         self.docs = []
         self.rows = []
+        self.file_rows = []
 
         self.canvas = Canvas()
         self.canvas.cursorMoved.connect(self._cursor)
         self.canvas.viewChanged.connect(self._zoom_label)
         self.canvas.layerMoved.connect(self._layer_moved)
+        self.canvas.measured.connect(self._measured)
+        self.canvas.toolChanged.connect(self._sync_tools)
+        self.palette_kind = str(self.settings.value("palette", "normal"))
+        if self.palette_kind not in PALETTES:
+            self.palette_kind = "normal"
 
-        side = QWidget()
+        side = self.side = QWidget()
         side.setFixedWidth(320)
         sv = QVBoxLayout(side)
         sv.setContentsMargins(8, 8, 8, 8)
@@ -472,6 +705,9 @@ class Window(QMainWindow):
         sv.addSpacing(8)
         sv.addWidget(self._heading("フリッカー"))
         sv.addWidget(self._flicker_box())
+        sv.addSpacing(8)
+        sv.addWidget(self._heading("測る"))
+        sv.addWidget(self._measure_box())
         sv.addStretch(1)
 
         center = QWidget()
@@ -488,18 +724,31 @@ class Window(QMainWindow):
             "拡大": lambda: self.canvas.zoom_at(1.25), "縮小": lambda: self.canvas.zoom_at(0.8),
             "フリッカー": lambda: self.flick_btn.toggle(),
             "左右反転": lambda: self.flip.toggle(), "90° 回す": self._rot90, "位置合わせを元に戻す": self._reset,
-            "すべての層を見せる": self._show_all, "使い方": lambda: QMessageBox.information(self, "使い方", HELP),
+            "ファイルを閉じる": lambda: self.close_file(),
+            "2 点の距離": lambda: self.canvas.set_tool("dist"), "穴の大きさ": lambda: self.canvas.set_tool("hole"),
+            "3 点で円": lambda: self.canvas.set_tool("circle3"), "測った線を消す": self._clear_measures, "すべての層を見せる": self._show_all, "使い方": lambda: QMessageBox.information(self, "使い方", HELP),
         })
         self._font_menu()
+        self._palette_menu()
 
         sb = self.statusBar()
         self.help_label = QLabel(SCREEN_HELP)   # 何も出ていないときは、画面の読み方を出しておく
         sb.addWidget(self.help_label, 1)
         self.pos_label = QLabel()
-        self.zoom_label = QLabel()
-        for w in (self.pos_label, self.zoom_label):
-            w.setMinimumWidth(120)
-            sb.addPermanentWidget(w)
+        self.pos_label.setMinimumWidth(170)
+        sb.addPermanentWidget(self.pos_label)
+        sb.addPermanentWidget(QLabel("実寸の"))
+        self.zoom_box = QComboBox()   # 倍率：選ぶか、数字を打って Enter
+        self.zoom_box.setEditable(True)
+        self.zoom_box.setInsertPolicy(QComboBox.NoInsert)
+        self.zoom_box.addItem("全体を表示", "fit")
+        for z in ZOOMS:
+            self.zoom_box.addItem(f"{z}%", z)
+        self.zoom_box.setMinimumWidth(110)
+        self.zoom_box.setStatusTip("倍率（実寸に対して）。選ぶか、数字を打って Enter")
+        self.zoom_box.activated.connect(self._zoom_pick)
+        self.zoom_box.lineEdit().returnPressed.connect(self._zoom_typed)
+        sb.addPermanentWidget(self.zoom_box)
 
         self._save_timer = QTimer(self, singleShot=True, interval=500, timeout=self.save_state)
         self._sync_detail()
@@ -521,9 +770,7 @@ class Window(QMainWindow):
         self.page.setStatusTip("この層に出すページ")
         self.page.currentIndexChanged.connect(self._page)
         self.color = QComboBox()
-        for name, c in COLORS:
-            self.color.addItem(name, c)
-        self.color.addItem("ほかの色…", "pick")
+        self._fill_colors()
         self.color.setStatusTip("黒い線をこの色にする（「そのまま」は PDF の色のまま）")
         self.color.activated.connect(self._color)
         self.flip = QCheckBox("左右反転")
@@ -582,6 +829,118 @@ class Window(QMainWindow):
         self._flick_timer = QTimer(self, interval=self.flick_ms.value(), timeout=self._flick_step)
         return w
 
+    def _measure_box(self):
+        w = QWidget()
+        g = QGridLayout(w)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setColumnStretch(1, 1)
+        self.tool_btns = {}
+        bh = QHBoxLayout()
+        for tool, label, tip in (("dist", "距離", "2 点の距離（M）"), ("hole", "穴", "穴の大きさ。穴の中をクリック（O）"),
+                                 ("circle3", "3 点で円", "円のふちを 3 か所クリック（Shift+O）")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setStatusTip(tip)
+            b.clicked.connect(lambda _=False, t=tool: (self.canvas.set_tool(t), self.canvas.setFocus()))
+            bh.addWidget(b)
+            self.tool_btns[tool] = b
+        g.addLayout(bh, 0, 0, 1, 2)
+        self.scale_box = QComboBox()
+        for name, v in SCALES:
+            self.scale_box.addItem(name, v)
+        self.scale_box.setStatusTip("PDF の図面が実物の何倍で描かれているか。測った長さをこれで割る")
+        i = self.scale_box.findData(float(self.settings.value("scale", 1.0)))
+        self.scale_box.setCurrentIndex(max(0, i))
+        self.canvas.scale = self.scale_box.currentData()
+        self.scale_box.currentIndexChanged.connect(self._scale)
+        g.addWidget(QLabel("図面の縮尺"), 1, 0)
+        g.addWidget(self.scale_box, 1, 1)
+        self.result = QLabel("")   # 最後に測った結果（文字だけ）
+        self.result.setWordWrap(True)
+        self.result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.result.setMinimumHeight(self.result.fontMetrics().height() * 2 + 4)
+        self.result.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        clear = QPushButton("消す")
+        clear.setStatusTip("台に描いた寸法を全部消す（Delete）")
+        clear.clicked.connect(self._clear_measures)
+        g.addWidget(self.result, 2, 0, 1, 2)
+        g.addWidget(clear, 3, 1, Qt.AlignRight)
+        return w
+
+    def _sync_tools(self):
+        for t, b in self.tool_btns.items():
+            b.setChecked(self.canvas.tool == t)
+        self.help_label.setText(TOOL_HELP.get(self.canvas.tool, SCREEN_HELP))
+
+    def _measured(self, text):
+        self.result.setText(text)
+        self.statusBar().showMessage(text, 8000)
+
+    def _clear_measures(self):
+        self.canvas.clear_measures()
+        self.result.setText("")
+
+    def _scale(self, i):
+        self.canvas.scale = self.scale_box.itemData(i)
+        self.settings.setValue("scale", self.canvas.scale)
+        if self.canvas.measures:
+            self.result.setText(self.canvas.text(self.canvas.measures[-1]))
+        self.canvas.update()
+
+    def _zoom_pick(self, i):
+        v = self.zoom_box.itemData(i)
+        if v == "fit":
+            self.canvas.fit()
+        else:
+            self.canvas.zoom_at(self.canvas.real_size_zoom() * v / 100 / self.canvas.zoom)
+        self.canvas.setFocus()
+
+    def _zoom_typed(self):
+        txt = "".join(ch for ch in self.zoom_box.currentText() if ch.isdigit() or ch == ".")
+        try:
+            v = float(txt)
+        except ValueError:
+            self._zoom_label()
+            return
+        if v > 0:
+            self.canvas.zoom_at(self.canvas.real_size_zoom() * v / 100 / self.canvas.zoom)
+        self.canvas.setFocus()
+
+    def _fill_colors(self):
+        cur = [self.color.itemData(i) for i in range(self.color.count())]
+        want = PALETTES[self.palette_kind] + COMMON_COLORS
+        if cur == [c for _, c in want] + ["pick"]:
+            return
+        self.color.blockSignals(True)
+        self.color.clear()
+        for name, c in want:
+            self.color.addItem(name, c)
+        self.color.addItem("ほかの色…", "pick")
+        self.color.blockSignals(False)
+
+    def _palette_menu(self):
+        group = QActionGroup(self)
+        for name, kind in (("ふつう", "normal"), ("色覚に配慮", "safe")):
+            a = self.actions[name]
+            a.setCheckable(True)
+            a.setChecked(self.palette_kind == kind)
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, k=kind: self.set_palette(k))
+
+    def set_palette(self, kind):
+        """配色を切り替える。候補の色を使っている層は、新しい配色の同じ順番の色に置き換える。"""
+        old = [c for _, c in PALETTES[self.palette_kind]]
+        new = [c for _, c in PALETTES[kind]]
+        self.palette_kind = kind
+        self.settings.setValue("palette", kind)
+        self._fill_colors()
+        for l in self.canvas.layers:
+            if l.color in old:
+                l.color = new[old.index(l.color)]
+                l.patch = None
+        self._sync_detail()
+        self._edited()
+
     def _font_menu(self):
         group = QActionGroup(self)
         cur = str(self.settings.value("fontPt", "os"))
@@ -610,6 +969,9 @@ class Window(QMainWindow):
 
     def open(self, path, add=False):
         path = str(Path(path).resolve())
+        if add and any(p == path for p, _ in self.docs):
+            self.statusBar().showMessage(f"もう開いている：{Path(path).name}", 6000)
+            return
         doc = QPdfDocument(self)
         err = doc.load(path)
         if err != QPdfDocument.Error.None_ or doc.pageCount() == 0:
@@ -623,7 +985,8 @@ class Window(QMainWindow):
         saved = self._load_state(path)
         start = len(self.canvas.layers)
         for i in range(doc.pageCount()):
-            color = DEFAULT_COLORS[(start + i) % len(DEFAULT_COLORS)]
+            pal = PALETTES[self.palette_kind]
+            color = pal[(start + i) % len(pal)][1]
             layer = Layer(doc, path, i, color, visible=(start + i) < 2)
             if i < len(saved):
                 layer.page = min(saved[i].get("page", i), doc.pageCount() - 1)
@@ -632,16 +995,45 @@ class Window(QMainWindow):
         self._name_layers()
         if not add:
             self.settings.setValue("lastFile", path)
-        self.setWindowTitle(f"{APP} — " + "、".join(Path(p).name for p, _ in self.docs))
+        self._title()
         self.canvas.selected = self.canvas.layers[start]
         self._rebuild_rows()
         self.canvas.fit()
         self.canvas.setFocus()
 
+    def close_file(self, path=None):
+        """ファイルを閉じて、その層を一覧と台から外す。層の設定は覚えておくので、また開けば戻る。"""
+        if path is None:
+            if not self.canvas.selected:
+                return
+            path = self.canvas.selected.path
+        self.save_state()
+        layers = self.canvas.layers
+        layers[:] = [l for l in layers if l.path != path]
+        for p, doc in [d for d in self.docs if d[0] == path]:
+            self.docs.remove((p, doc))
+            doc.close()
+            doc.deleteLater()
+        if self.canvas.selected not in layers:
+            self.canvas.selected = layers[0] if layers else None
+        if self.canvas.only is not None and self.canvas.only not in layers:
+            self.canvas.only = None
+        self.settings.setValue("lastFile", self.docs[0][0] if self.docs else "")
+        self._name_layers()
+        self._title()
+        self._rebuild_rows()
+        self.canvas.changed()
+        self.statusBar().showMessage(f"閉じた：{Path(path).name}", 6000)
+
+    def _title(self):
+        names = "、".join(Path(p).name for p, _ in self.docs)
+        self.setWindowTitle(f"{APP} — {names}" if names else APP)
+
     def _name_layers(self):
         many = len(self.docs) > 1
         for l in self.canvas.layers:
-            l.name = (f"{Path(l.path).stem} " if many else "") + f"{l.page + 1}P"
+            l.name = f"{l.page + 1}P"
+            l.label = (f"{Path(l.path).stem} " if many else "") + l.name   # 一覧の外（台の上）で使う名前
 
     def export(self):
         path, _ = QFileDialog.getSaveFileName(self, "画像で保存", self._dir(), "PNG (*.png)")
@@ -669,16 +1061,35 @@ class Window(QMainWindow):
 
     # 層の一覧 ------------------------------------------------------
     def _rebuild_rows(self):
-        for r in self.rows:
+        for r in self.rows + self.file_rows:
             r.deleteLater()
-        self.rows = []
-        for l in self.canvas.layers:
-            r = LayerRow(l)
-            r.clicked.connect(self.select)
-            r.edited.connect(self._row_edited)
-            self.list_box.insertWidget(self.list_box.count() - 1, r)
-            self.rows.append(r)
+        self.rows, self.file_rows = [], []
+        for path, _ in self.docs:   # ファイルの見出し、その下にページの層
+            f = FileRow(path)
+            f.toggled.connect(self._file_visible)
+            f.closed.connect(self.close_file)
+            self.list_box.insertWidget(self.list_box.count() - 1, f)
+            self.file_rows.append(f)
+            for l in self.canvas.layers:
+                if l.path != path:
+                    continue
+                r = LayerRow(l)
+                r.clicked.connect(self.select)
+                r.edited.connect(self._row_edited)
+                self.list_box.insertWidget(self.list_box.count() - 1, r)
+                self.rows.append(r)
+        self._sync_files()
         self.select(self.canvas.selected)
+
+    def _sync_files(self):
+        for f in self.file_rows:
+            f.sync([l.visible for l in self.canvas.layers if l.path == f.path])
+
+    def _file_visible(self, path, on):
+        for l in self.canvas.layers:
+            if l.path == path:
+                l.visible = on
+        self._edited()
 
     def select(self, layer):
         self.canvas.selected = layer
@@ -688,6 +1099,7 @@ class Window(QMainWindow):
         self.canvas.update()
 
     def _row_edited(self):
+        self._sync_files()
         self._dirty()
         self.canvas.changed()
 
@@ -703,10 +1115,11 @@ class Window(QMainWindow):
         for i in range(l.doc.pageCount()):
             self.page.addItem(f"{i + 1}P", i)
         self.page.setCurrentIndex(l.page)
+        self._fill_colors()
         idx = self.color.findData(l.color)
-        if idx < 0:
-            self.color.insertItem(len(COLORS), l.color, l.color)
-            idx = len(COLORS)
+        if idx < 0:   # 候補にない色（ほかの色… で選んだもの）
+            idx = self.color.count() - 1
+            self.color.insertItem(idx, l.color, l.color)
         self.color.setCurrentIndex(idx)
         self.flip.setChecked(l.flip)
         self.sx.setValue(l.dx / MM)
@@ -718,6 +1131,7 @@ class Window(QMainWindow):
     def _edited(self):
         for r in self.rows:
             r.sync()
+        self._sync_files()
         self._dirty()
         self.canvas.changed()
 
@@ -725,6 +1139,7 @@ class Window(QMainWindow):
         self._sync_detail()
         for r in self.rows:
             r.sync()
+        self._sync_files()
         self._dirty()
 
     def _page(self, i):
@@ -817,7 +1232,8 @@ class Window(QMainWindow):
             self.pos_label.setText(f"x {pt.x() / MM:7.2f}  y {pt.y() / MM:7.2f} mm")
 
     def _zoom_label(self):
-        self.zoom_label.setText(f"実寸の {self.canvas.zoom / self.canvas.real_size_zoom() * 100:.0f}%")
+        if not self.zoom_box.lineEdit().hasFocus():
+            self.zoom_box.setEditText(f"{self.canvas.zoom / self.canvas.real_size_zoom() * 100:.0f}%")
 
     # ドラッグ＆ドロップ --------------------------------------------
     def dragEnterEvent(self, e):
@@ -830,13 +1246,28 @@ class Window(QMainWindow):
         for i, f in enumerate(files):
             self.open(f, add=add or i > 0)
 
+    def changeEvent(self, e):
+        # 窓のフォーカスが外れたら、アクセントカラーの所はどれも同じ灰色にそろえる（Seiton UI ガイドライン 1. 色）
+        if e.type() == e.Type.ActivationChange and hasattr(self, "side"):
+            self.side.setStyleSheet("" if self.isActiveWindow() else INACTIVE_CSS)
+        super().changeEvent(e)
+
     def closeEvent(self, e):
         self.save_state()
         super().closeEvent(e)
 
 
+def checked_css(c):
+    """押したままのボタン（測る道具・フリッカー）は、今選んでいるものなのでアクセントカラーにする。"""
+    return (f"QPushButton:checked {{ background: {c['acc']}; color: {c['acctext']}; "
+            f"border: 1px solid {c['acc']}; border-radius: 2px; padding: 3px; }}")
+
+
+INACTIVE_CSS = f"QPushButton:checked {{ background: {INACTIVE_GRAY}; border-color: {INACTIVE_GRAY}; }}"
+
+
 def main():
-    app = create_app(APP)
+    app = create_app(APP, extra_css=checked_css)
     win = Window(app)
     app.seiton_apply()
     win.show()
